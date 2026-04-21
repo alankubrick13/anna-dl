@@ -127,3 +127,4 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+debug.html\ndebug.png\n.chrome-data/\nchrome-data/\nvenv/\nassets/

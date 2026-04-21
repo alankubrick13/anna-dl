@@ -6,6 +6,10 @@ import sys
 import argparse
 import json
 from pathlib import Path
+import requests
+from rich.console import Console
+from rich.table import Table
+import questionary
 
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
@@ -13,6 +17,7 @@ from selenium.webdriver.common.by import By
 from selenium.common.exceptions import NoSuchElementException
 from selenium.webdriver.chrome.service import Service as ChromeService
 from webdriver_manager.chrome import ChromeDriverManager
+from webdriver_manager.core.os_manager import ChromeType
 
 # Default download path -> ./assets/{book}
 C_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -51,12 +56,49 @@ parser.add_argument('path', metavar='path', type=str, default=DL_PATH, action='s
                     nargs='?', help='A path for the download')
 
 parser.add_argument('--s', metavar='search', type=str, action='store',
-                    required=True, help='A search query for the download')
+                    required=False, help='A search query for the download')
 
-parser.add_argument('--n', metavar='quantity', type=int, default=5, 
+parser.add_argument('--n', metavar='quantity', type=int, default=10, 
                     help='Number of search results desired')
 
 args = parser.parse_args()
+
+console = Console()
+
+if not args.s:
+    ascii_art = r"""[bold magenta]
+    ___                    ____  __ 
+   /   |  ____  ____  ____/ / / / / 
+  / /| | / __ \/ __ \/ __  / / / /  
+ / ___ |/ / / / / / / /_/ / /_/ /___
+/_/  |_/_/ /_/_/ /_/\__,_/\____/_____/
+[/bold magenta]"""
+    console.print(ascii_art)
+    
+    args.s = questionary.text("O que você deseja buscar?").ask()
+    if not args.s:
+        console.print("[bold red]Busca cancelada.[/bold red]")
+        sys.exit(0)
+    console.print()
+
+DOMAINS = ['annas-archive.gl', 'annas-archive.gd', 'annas-archive.pk', 'annas-archive.se', 'annas-archive.gs']
+active_domain = None
+
+with console.status("[bold green]Verificando disponibilidade dos domínios do Anna's Archive...", spinner="dots") as status:
+    for domain in DOMAINS:
+        try:
+            url = f"https://{domain}"
+            response = requests.get(url, timeout=5, headers={'User-Agent': 'Mozilla/5.0'})
+            if response.status_code == 200 and 'parklogic' not in response.text.lower():
+                active_domain = domain
+                console.print(f"[bold cyan]✓ Domínio conectado:[/bold cyan] {active_domain}")
+                break
+        except requests.RequestException:
+            continue
+
+if not active_domain:
+    console.print("[bold red]Nenhum domínio ativo encontrado. Tente novamente mais tarde.[/bold red]")
+    sys.exit(1)
 
 # Disable unsightly webdriver-manager log messages
 os.environ['WDM_LOG_LEVEL'] = '0'
@@ -73,13 +115,25 @@ chrome_options.add_argument("--disable-dev-shm-usage")
 chrome_options.add_argument("--disable-logging")
 chrome_options.add_argument("--log-level=3")
 chrome_options.add_argument("--silent")
+
+# Configurar diretório de dados para evitar conflito de permissões do Snap
+chrome_options.add_argument(f"--user-data-dir={os.path.join(C_DIR, '.chrome-data')}")
+
 chrome_options.add_experimental_option('excludeSwitches', ['enable-logging'])
 chrome_options.add_experimental_option('useAutomationExtension', False)
+
+# Fix específico para Linux Ubuntu com Snap (que o seu ambiente usa)
+if os.path.exists('/snap/bin/chromium'):
+    chrome_options.binary_location = '/snap/bin/chromium'
+    chrome_type_param = ChromeType.CHROMIUM
+else:
+    # No Windows, Mac, ou Linux sem Snap, usamos o Chrome nativo normal
+    chrome_type_param = ChromeType.GOOGLE
 
 # Try to get chromedriver path and find the actual executable
 try:
     # Get the chromedriver path
-    driver_path = ChromeDriverManager().install()
+    driver_path = ChromeDriverManager(chrome_type=chrome_type_param).install()
     
     # Fix for the incorrect path issue - find the actual chromedriver executable
     if 'THIRD_PARTY_NOTICES' in driver_path or not driver_path.endswith('chromedriver'):
@@ -146,7 +200,7 @@ command_result = driver.execute("send_command", params)
 sresults = []
 
 # Search query and begin download
-start_url = f"https://annas-archive.org/search?q={search}"
+start_url = f"https://{active_domain}/search?q={search}"
 driver.get(start_url)
 
 # Wait for page to load
@@ -161,15 +215,13 @@ time.sleep(1)
 # Find book links using the correct selector from the HTML structure
 book_links = driver.find_elements(By.CSS_SELECTOR, 'a.js-vim-focus.custom-a')
 
-print(f"Found {len(book_links)} book links")
-
 # Check if we have enough results
 if len(book_links) < result_count:
     result_count = len(book_links)
     print(f"Only {result_count} results found")
 
 if result_count == 0:
-    print("No results found. Please check your search query.")
+    console.print("[bold red]Nenhum resultado encontrado. Verifique sua busca.[/bold red]")
     driver.quit()
     sys.exit(1)
 
@@ -178,114 +230,96 @@ for n in range(result_count):
     href = str(book_links[n].get_attribute('href'))
     sresults.append(href)
 
-# Loop through the book links and extract information directly
-for i in range(result_count):
-    try:
-        # Get the book link element
-        book_link = book_links[i]
-        
-        # Extract title directly from the link text
-        title = book_link.text.strip()
-        
-        # Find the parent container for this book
-        # Navigate up to find the main container
-        container = book_link
+table = Table(show_header=True, header_style="bold magenta")
+table.add_column("Opção", style="dim", width=5)
+table.add_column("Título", style="cyan")
+table.add_column("Autor", style="green")
+table.add_column("Ano", justify="center")
+table.add_column("Idioma", justify="center")
+table.add_column("Tamanho/Fmt", justify="right")
+
+choices = []
+
+with console.status("[bold green]Extraindo dados dos livros...", spinner="bouncingBar"):
+    for i in range(result_count):
         try:
-            for _ in range(5):  # Try up to 5 parent levels
-                container = container.find_element(By.XPATH, "..")
-                classes = container.get_attribute('class') or ""
-                if 'flex' in classes and ('pt-3' in classes or 'border-b' in classes):
-                    break
-        except:
-            # If we can't find the container, use the book_link's immediate parent
-            container = book_link.find_element(By.XPATH, "../..")
-        
-        print(f"\n[{i+1}] {title}")
-        
-        # Extract all text from the container for debugging
-        all_text = container.text
-        
-        # Extract author - look for any link that contains author info
-        author = "Unknown"
-        try:
-            # Look for links in the container that might be author links
-            all_links = container.find_elements(By.TAG_NAME, 'a')
-            for link in all_links:
-                href = link.get_attribute('href') or ""
-                text = link.text.strip()
-                # Skip the main title link and empty links
-                if href and 'search?q=' in href and text and text != title:
-                    # Check if this looks like an author (usually appears after title)
-                    if len(text.split(',')) <= 2 and len(text.split()) <= 4:  # Author names are usually short
-                        author = text
+            book_link = book_links[i]
+            title = book_link.text.strip()
+            
+            container = book_link
+            try:
+                for _ in range(5):
+                    container = container.find_element(By.XPATH, "..")
+                    classes = container.get_attribute('class') or ""
+                    if 'flex' in classes and ('pt-3' in classes or 'border-b' in classes):
                         break
-        except Exception as e:
-            print(f"\t  Error extracting author: {e}")
-        
-        print(f"\tAuthor: {author}")
-        
-        # Extract year/publisher from text
-        publisher = "Unknown"
-        try:
-            import re
-            # Look for 4-digit year
-            year_match = re.search(r'\b(19|20)\d{2}\b', all_text)
-            if year_match:
-                publisher = year_match.group(0)
-        except Exception as e:
-            print(f"\t  Error extracting year: {e}")
+            except:
+                container = book_link.find_element(By.XPATH, "../..")
             
-        print(f"\tYear: {publisher}")
+            all_text = container.text
+            
+            author = "Desconhecido"
+            try:
+                all_links = container.find_elements(By.TAG_NAME, 'a')
+                for link in all_links:
+                    href = link.get_attribute('href') or ""
+                    text = link.text.strip()
+                    if href and 'search?q=' in href and text and text != title:
+                        if len(text.split(',')) <= 2 and len(text.split()) <= 4:
+                            author = text
+                            break
+            except Exception: pass
+            
+            publisher = "-"
+            try:
+                import re
+                year_match = re.search(r'\b(19|20)\d{2}\b', all_text)
+                if year_match:
+                    publisher = year_match.group(0)
+            except Exception: pass
 
-        # Extract metadata from text
-        language = "Unknown"
-        file_format = "Unknown" 
-        file_size = "Unknown"
-        
-        try:
-            import re
-            
-            # Extract language (pattern like "English [en]")
-            language_match = re.search(r'(\w+)\s+\[([a-z]{2})\]', all_text)
-            if language_match:
-                language = language_match.group(1)
-            
-            # Extract file format (like EPUB, PDF) - look for common formats
-            format_match = re.search(r'\b(EPUB|PDF|MOBI|AZW3|TXT|DOC|DOCX)\b', all_text, re.IGNORECASE)
-            if format_match:
-                file_format = format_match.group(1).upper()
-            
-            # Extract file size (like 0.3MB)
-            size_match = re.search(r'(\d+\.?\d*\s*[MKG]B)', all_text, re.IGNORECASE)
-            if size_match:
-                file_size = size_match.group(1)
-                
-        except Exception as e:
-            print(f"\t  Error extracting metadata: {e}")
+            language = "-"
+            file_format = "-" 
+            file_size = "-"
+            try:
+                language_match = re.search(r'(\w+)\s+\[([a-z]{2})\]', all_text)
+                if language_match: language = language_match.group(1)
+                format_match = re.search(r'\b(EPUB|PDF|MOBI|AZW3|TXT|DOC|DOCX)\b', all_text, re.IGNORECASE)
+                if format_match: file_format = format_match.group(1).upper()
+                size_match = re.search(r'(\d+\.?\d*\s*[MKG]B)', all_text, re.IGNORECASE)
+                if size_match: file_size = size_match.group(1)
+            except Exception: pass
 
-        print(f"\tLanguage: {language}")
-        print(f"\tFormat: {file_format}, Size: {file_size}")
-        
-        # Debug: print some of the raw text if needed
-        if i == 0:  # Print debug info for first result
-            print(f"\t  Debug - Container text preview: {all_text[:200]}...")
-        
-    except Exception as e:
-        print(f"\n[{i+1}] Error extracting info for book {i+1}: {e}")
-        # Print at least the title if we can get it
-        try:
-            title = book_links[i].text.strip()
-            print(f"\tTitle: {title}")
-        except:
-            print(f"\tCould not extract title")
+            table.add_row(
+                str(i + 1),
+                title[:50] + "..." if len(title) > 50 else title,
+                author[:25] + "..." if len(author) > 25 else author,
+                publisher,
+                language,
+                f"{file_size} {file_format}"
+            )
+            choices.append(f"{i + 1} - {title[:50]} ({file_format})")
+            
+        except Exception as e:
+            choices.append(f"{i + 1} - Erro ao ler metadados")
+            table.add_row(str(i + 1), "Erro", "-", "-", "-", "-")
+
+console.print()
+console.print(table)
+console.print()
 
 try:
-    book_selection = int(input("\nEnter desired download: "))
+    selection = questionary.select(
+        "Selecione o livro que deseja baixar:",
+        choices=choices,
+        use_indicator=True
+    ).ask()
     
-    if book_selection < 1 or book_selection > len(sresults):
-        print("Invalid selection")
+    if not selection:
         driver.quit()
-        sys.exit(1)
+        sys.exit(0)
+        
+    book_selection = int(selection.split(" - ")[0])
 
     driver.get(sresults[book_selection-1])
     
@@ -312,67 +346,68 @@ try:
 
     page_text = driver.find_element(By.XPATH, "/html/body").text.lower()
 
+    libgen_success = False
+
     if 'libgen' in page_text:
         try:
-            # Try multiple selectors for libgen link
-            libgen_link = None
-            
-            # Try different possible selectors
-            selectors = [
-                "//a[@class='js-download-link' and contains(@href, 'libgen') and text()='Libgen.li']",
-                "//a[contains(@href, 'libgen') and contains(@class, 'download')]",
-                "//a[contains(text(), 'Libgen') and contains(@href, 'libgen')]",
-                "//a[contains(@href, 'libgen')]"
-            ]
-            
-            for selector in selectors:
-                try:
-                    element = driver.find_element(By.XPATH, selector)
-                    libgen_link = element.get_attribute('href')
-                    break
-                except NoSuchElementException:
-                    continue
-            
-            if not libgen_link:
-                print("Could not find libgen download link")
-                raise NoSuchElementException("Libgen link not found")
-
-            # Open download link on libgen
-            driver.get(libgen_link)
-            time.sleep(3)
-            
-            # Look for download link on libgen page
-            try:
-                driver.execute_script("document.querySelector('a[href*=\"get.php\"]').click();")
-            except:
-                # Try alternative selectors
-                download_selectors = [
-                    "//a[contains(@href, 'get.php')]",
-                    "//a[contains(text(), 'GET')]",
-                    "//a[contains(@href, 'download')]"
+            with console.status("[bold blue]Tentando download automático via Libgen...", spinner="bouncingBar"):
+                # Try multiple selectors for libgen link
+                libgen_link = None
+                
+                # Try different possible selectors
+                selectors = [
+                    "//a[@class='js-download-link' and contains(@href, 'libgen') and text()='Libgen.li']",
+                    "//a[contains(@href, 'libgen') and contains(@class, 'download')]",
+                    "//a[contains(text(), 'Libgen') and contains(@href, 'libgen')]",
+                    "//a[contains(@href, 'libgen')]"
                 ]
                 
-                for selector in download_selectors:
+                for selector in selectors:
                     try:
-                        download_link = driver.find_element(By.XPATH, selector)
-                        download_link.click()
+                        element = driver.find_element(By.XPATH, selector)
+                        libgen_link = element.get_attribute('href')
                         break
                     except NoSuchElementException:
                         continue
+                
+                if not libgen_link:
+                    raise NoSuchElementException("Libgen link not found")
 
-            print(f"Downloading ...")
+                # Open download link on libgen
+                driver.get(libgen_link)
+                time.sleep(3)
+                
+                # Look for download link on libgen page
+                try:
+                    driver.execute_script("document.querySelector('a[href*=\"get.php\"]').click();")
+                except:
+                    # Try alternative selectors
+                    download_selectors = [
+                        "//a[contains(@href, 'get.php')]",
+                        "//a[contains(text(), 'GET')]",
+                        "//a[contains(@href, 'download')]"
+                    ]
+                    
+                    for selector in download_selectors:
+                        try:
+                            download_link = driver.find_element(By.XPATH, selector)
+                            download_link.click()
+                            break
+                        except NoSuchElementException:
+                            continue
 
-            dl_time = dlwait(DL_PATH)
+            with console.status("[bold green]Baixando arquivo... (pode demorar um pouco)", spinner="dots"):
+                dl_time = dlwait(DL_PATH)
 
-            print(f'Successfully downloaded. ({dl_time} seconds)')
+            console.print(f"[bold cyan]✓ Download concluído com sucesso![/] ({dl_time} segundos)")
+            libgen_success = True
             
-        except Exception as e:
-            print(f"Error with libgen download: {e}")
-            print("Falling back to manual link selection...")
-    
-    if 'libgen' not in page_text or 'Error with libgen download:' in str(locals()):
-        print("ERROR: libgen.li link not found or failed.")
-        print("The following links require human verification.")
+        except Exception:
+            pass
+            
+    if not libgen_success:
+        console.print("\n[bold yellow]⚠ Download automático (Libgen) não disponível para este arquivo.[/]")
+        console.print("[dim]Aqui estão os links alternativos para download manual:[/]\n")
         time.sleep(2)
 
         # Find all download links
@@ -386,31 +421,32 @@ try:
             if not download_elements:
                 download_elements = driver.find_elements(By.XPATH, "//a[contains(@href, 'http') and (contains(@href, 'libgen') or contains(@href, 'download') or contains(@href, 'mirror'))]")
 
-            # Iterate through the download options
-            for i, element in enumerate(download_elements, start=1):
-                try:
-                    link_text = element.text.strip()
-                    link_href = element.get_attribute('href')
-                    
-                    # Get parent element text for context
-                    parent_text = ""
+            if not download_elements:
+                console.print("[red]Nenhum link de download manual encontrado.[/red]")
+            else:
+                links_table = Table(show_header=True, header_style="bold yellow")
+                links_table.add_column("Servidor", style="cyan")
+                links_table.add_column("Link de Download", style="blue")
+
+                # Iterate through the download options
+                for element in download_elements:
                     try:
-                        parent_text = element.find_element(By.XPATH, "..").text.strip()
-                    except:
-                        pass
+                        link_text = element.text.strip()
+                        link_href = element.get_attribute('href')
+                        
+                        if not link_text:
+                            link_text = "Download Mirror"
 
-                    # Print the extracted information
-                    print(f"\nOption {i}:")
-                    print(f"\tLink Text: {link_text}")
-                    print(f"\tLink Href: {link_href}")
-                    if parent_text and parent_text != link_text:
-                        print(f"\tContext: {parent_text}")
-
-                except Exception as e:
-                    print(f"\nOption {i}: Error extracting link info - {e}")
+                        if link_href:
+                            links_table.add_row(link_text, link_href)
+                    except Exception:
+                        continue
+                
+                console.print(links_table)
+                console.print("\n[italic]Dica: Copie e cole o link no seu navegador, ou segure Ctrl/Cmd e clique no link.[/italic]\n")
                     
         except Exception as e:
-            print(f"Could not find download links: {e}")
+            console.print(f"[red]Erro ao buscar links: {e}[/red]")
 
 except KeyboardInterrupt:
     print("\nScript interrupted by user")
