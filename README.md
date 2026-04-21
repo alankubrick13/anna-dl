@@ -9,7 +9,7 @@
 > **anna-dl** — Busque e baixe livros do Anna's Archive diretamente do terminal.
 
 [![Python](https://img.shields.io/badge/Python-3.9%2B-blue?style=flat-square&logo=python)](https://python.org)
-[![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-GPL_v3-blue.svg?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey?style=flat-square)]()
 
 ---
@@ -49,7 +49,7 @@ O projeto nasceu como uma evolução do [`zlib-dl`](https://github.com/Nquxii/zl
 ### 1. Clone o repositório
 
 ```bash
-git clone https://github.com/Nquxii/anna-dl
+git clone https://github.com/alankubrick13/anna-dl
 cd anna-dl
 ```
 
